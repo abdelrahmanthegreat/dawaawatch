@@ -1,0 +1,15 @@
+node_modules/
+.next/
+*.log
+
+# Local secrets and native/runtime support assets
+.env
+.env.local
+.browser-libs/
+.venv-reports/
+.report-libs/
+
+# Generated verification and report artifacts
+artifacts/
+reports/out/
+tsconfig.tsbuildinfo

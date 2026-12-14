@@ -1,0 +1,483 @@
+openapi: 3.1.0
+info:
+  title: National Unified Pharmaceutical Supply Chain — Dashboard Read API
+  version: 1.0.0
+  description: |
+    GPP-POD-DASH-1.0 read-side contract. The dashboard is read-only except alert acknowledgement.
+    Tiers are always read from risk_scores.tier; clients must never recompute threshold boundaries.
+    All operational fixtures carry synthetic provenance and must be badged by consumers.
+servers:
+  - url: /
+tags:
+  - name: Session
+  - name: Reads
+  - name: Reports
+paths:
+  /api/health:
+    get:
+      tags: [Reads]
+      summary: Platform healthcheck and serving-store cardinality
+      responses:
+        "200":
+          description: Database healthy and deterministic seed available.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  db: { type: string }
+                  broker: { type: string }
+                  lake: { type: string }
+                  serving_store: { type: object, additionalProperties: true }
+        "500": { description: Database unavailable. }
+  /api/v1/auth/login:
+    post:
+      tags: [Session]
+      summary: Issue a memory-held HS256 JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password }
+      responses:
+        "200":
+          description: Role-bearing token. Unknown users and wrong passwords have identical 401 timing.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in, role, username]
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string, enum: [bearer] }
+                  expires_in: { type: integer, example: 3600 }
+                  role: { $ref: "#/components/schemas/Role" }
+                  username: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/health:
+    get:
+      tags: [Reads]
+      summary: Serving-store dependency health
+      responses:
+        "200":
+          description: PostgreSQL is up. Broker and lake are explicitly not queried by this read-side pod.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  db: { type: string }
+                  broker: { type: string }
+                  lake: { type: string }
+  /api/v1/map/risk:
+    get:
+      tags: [Reads]
+      security: [{ bearerAuth: [] }]
+      description: |
+        Always returns exactly 27 ADM1 rows, including governorates without predictions. Non-PoC rows
+        carry in_poc=false and tier=grey. Empty or short responses are bugs. Grey alone does not distinguish
+        out-of-scope rows: consumers must use in_poc for hatch rendering. Rows are selected from stored tiers.
+      parameters:
+        - { $ref: "#/components/parameters/Horizon" }
+        - { $ref: "#/components/parameters/Gtin" }
+        - { $ref: "#/components/parameters/DrugClass" }
+        - { $ref: "#/components/parameters/Manufacturer" }
+      responses:
+        "200":
+          description: Exactly 27 rows, exactly 3 with in_poc=true.
+          content:
+            application/json:
+              schema:
+                type: array
+                minItems: 27
+                maxItems: 27
+                items: { $ref: "#/components/schemas/MapRisk" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/risks:
+    get:
+      tags: [Reads]
+      security: [{ bearerAuth: [] }]
+      description: |
+        Returns every trade item in scope, including grey rows, ordered red/yellow/green/grey then ascending
+        predicted stock days. Red always means <7 days, yellow 7–20, green ≥21. Grey only means completeness <70%.
+      parameters:
+        - { $ref: "#/components/parameters/Governorate" }
+        - { $ref: "#/components/parameters/Horizon" }
+        - { $ref: "#/components/parameters/Gtin" }
+        - { $ref: "#/components/parameters/DrugClass" }
+        - { $ref: "#/components/parameters/Manufacturer" }
+      responses:
+        "200":
+          description: Governorate read model.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [governorate, horizon_days, scores]
+                properties:
+                  governorate: { type: string }
+                  name_ar: { type: string }
+                  in_poc: { type: boolean }
+                  horizon_days: { type: integer, enum: [7, 14, 28] }
+                  scores:
+                    type: array
+                    items: { $ref: "#/components/schemas/RiskScore" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: Unknown governorate. }
+  /api/v1/catalog:
+    get:
+      tags: [Reads]
+      security: [{ bearerAuth: [] }]
+      summary: Essential-medicine filter catalog and latest model-run identity
+      responses:
+        "200":
+          description: GTIN reference items, manufacturers, classes, and model run.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Catalog" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/shipments:
+    get:
+      tags: [Reads]
+      security: [{ bearerAuth: [] }]
+      summary: Recent shipment index with recorded hop counts
+      responses:
+        "200":
+          description: Recent consignments; hop_count never implies completeness by itself.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ShipmentSummary" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/trace/{shipment_id}:
+    get:
+      tags: [Reads]
+      security: [{ bearerAuth: [] }]
+      description: |
+        Hops are ordered by seq. chain_complete is false unless exactly factory→warehouse→pharmacy hops exist
+        with strictly increasing timestamps. A missing hop is never fabricated. Unknown shipments return 404,
+        distinct from a known shipment with zero hops and chain_complete=false.
+      parameters:
+        - name: shipment_id
+          in: path
+          required: true
+          schema: { type: string, example: SHP-2026-0007 }
+      responses:
+        "200":
+          description: Shipment and all recorded hops.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Trace" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: Shipment not found; clean non-empty error body. }
+  /api/v1/alerts:
+    get:
+      tags: [Reads]
+      security: [{ bearerAuth: [] }]
+      description: Severity ordered critical > warning > info, then created_at descending. Acknowledged rows remain visible.
+      parameters:
+        - name: severity
+          in: query
+          schema: { $ref: "#/components/schemas/Severity" }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - { $ref: "#/components/parameters/Governorate" }
+        - { $ref: "#/components/parameters/WindowDays" }
+        - { $ref: "#/components/parameters/Gtin" }
+        - { $ref: "#/components/parameters/DrugClass" }
+        - { $ref: "#/components/parameters/Manufacturer" }
+      responses:
+        "200":
+          description: Scoped alert rows.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Alert" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/alerts/{id}/ack:
+    post:
+      tags: [Reads]
+      security: [{ bearerAuth: [] }]
+      description: |
+        Analyst/admin only. Alert update and audit_log insert commit in one transaction. Repeating the action
+        for an acknowledged alert returns 200 without another audit row. Pharmacists receive 403.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200":
+          description: Acknowledged or idempotent prior acknowledgement.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [acknowledged, by]
+                properties:
+                  acknowledged: { type: boolean, enum: [true] }
+                  by: { type: string }
+                  idempotent: { type: boolean }
+                  acknowledged_at: { type: [string, "null"], format: date-time }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: Alert not found. }
+  /api/v1/kpis:
+    get:
+      tags: [Reads]
+      security: [{ bearerAuth: [] }]
+      description: |
+        Every number is an aggregate over live serving-store tables; no constants are used. availability_rate
+        is (green+yellow cells)/all cells and is always in [0,1]. n_at_risk counts governorates with ≥1 red cell.
+        n_governorates_reported is 27 and n_in_poc is 3 because all ADM1 reference rows are counted.
+      parameters:
+        - { $ref: "#/components/parameters/WindowDays" }
+        - { $ref: "#/components/parameters/Horizon" }
+        - { $ref: "#/components/parameters/Governorate" }
+        - { $ref: "#/components/parameters/Gtin" }
+        - { $ref: "#/components/parameters/DrugClass" }
+        - { $ref: "#/components/parameters/Manufacturer" }
+      responses:
+        "200":
+          description: Live KPI aggregates and governorate comparison.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Kpis" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/reports/{period}:
+    get:
+      tags: [Reports]
+      security: [{ bearerAuth: [] }]
+      description: |
+        Analyst/admin only. Weekly uses ISO week boundaries and monthly the calendar month. PDF is rendered
+        by WeasyPrint with Arabic labels and a persistent simulated-data statement. CSV exposes the same
+        risk_scores rows as v_risk_tiers and is the supported Power BI handoff source.
+      parameters:
+        - name: period
+          in: path
+          required: true
+          schema: { type: string, enum: [weekly, monthly] }
+      responses:
+        "200":
+          description: Non-empty report selected by Accept header (or format=csv).
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+            text/csv:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { description: Honest renderer-unavailable response; CSV remains available. }
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    Governorate:
+      name: governorate
+      in: query
+      schema: { type: string, example: Cairo }
+    Horizon:
+      name: horizon
+      in: query
+      schema: { type: integer, enum: [7, 14, 28], default: 28 }
+    WindowDays:
+      name: window_days
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 90, default: 7 }
+    Gtin:
+      name: gtin
+      in: query
+      schema: { type: string, minLength: 13, maxLength: 13 }
+    DrugClass:
+      name: drug_class
+      in: query
+      schema: { type: string, enum: [Access, Watch, Reserve] }
+    Manufacturer:
+      name: manufacturer
+      in: query
+      schema: { type: string }
+  responses:
+    Unauthorized:
+      description: Missing, invalid, or expired token. Expiry uses detail=token_expired.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: Authenticated role is not authorized for this action.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Role: { type: string, enum: [pharmacist, eda_analyst, admin] }
+    Tier:
+      type: string
+      enum: [green, yellow, red, grey]
+      description: Stored upstream. red⇔<7 days, green⇔≥21 days, yellow 7–20, grey⇔completeness<70%.
+    Severity: { type: string, enum: [info, warning, critical] }
+    Provenance: { type: string, enum: [synthetic, real] }
+    Error:
+      type: object
+      properties:
+        detail: { type: string }
+        request_id: { type: string }
+    MapRisk:
+      type: object
+      required: [governorate, tier, in_poc, predicted_stock_days]
+      properties:
+        governorate: { type: string }
+        name_ar: { type: string }
+        pcode: { type: string }
+        tier: { $ref: "#/components/schemas/Tier" }
+        in_poc: { type: boolean }
+        predicted_stock_days: { type: [number, "null"] }
+        drug_id: { type: [string, "null"] }
+        trade_item_name: { type: [string, "null"] }
+        completeness_ratio: { type: [number, "null"], minimum: 0, maximum: 1 }
+        scored_at: { type: [string, "null"], format: date-time }
+        model_run_id: { type: [string, "null"] }
+    RiskScore:
+      type: object
+      required: [drug_id, tier, predicted_stock_days, scored_at]
+      properties:
+        drug_id: { type: string }
+        trade_item_name: { type: string }
+        inn: { type: string }
+        strength: { type: string }
+        dosage_form: { type: string }
+        awa_class: { type: string }
+        essential_class: { type: string }
+        manufacturer: { type: string }
+        tier: { $ref: "#/components/schemas/Tier" }
+        predicted_stock_days: { type: number }
+        completeness_ratio: { type: number, minimum: 0, maximum: 1 }
+        scored_at: { type: string, format: date-time }
+        provenance: { $ref: "#/components/schemas/Provenance" }
+    TraceHop:
+      type: object
+      required: [seq, facility_id, facility_type, at, provenance]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        facility_id: { type: string }
+        facility_name: { type: string }
+        facility_type: { type: string, enum: [factory, warehouse, pharmacy] }
+        governorate: { type: string }
+        at: { type: string, format: date-time }
+        provenance: { $ref: "#/components/schemas/Provenance" }
+    Trace:
+      type: object
+      required: [shipment_id, drug_id, hops, chain_complete]
+      properties:
+        shipment_id: { type: string }
+        drug_id: { type: string }
+        trade_item_name: { type: string }
+        quantity_units: { type: integer }
+        hops: { type: array, items: { $ref: "#/components/schemas/TraceHop" } }
+        chain_complete: { type: boolean }
+    Alert:
+      type: object
+      required: [id, severity, kind, title, created_at]
+      properties:
+        id: { type: integer }
+        event_id: { type: [string, "null"] }
+        severity: { $ref: "#/components/schemas/Severity" }
+        kind: { type: string, enum: [anomaly, shortage_risk, delay_burst] }
+        title: { type: string }
+        message: { type: string }
+        governorate: { type: string }
+        drug_id: { type: [string, "null"] }
+        trade_item_name: { type: [string, "null"] }
+        inn: { type: [string, "null"] }
+        awa_class: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        acknowledged_by: { type: [string, "null"] }
+        acknowledged_at: { type: [string, "null"], format: date-time }
+        provenance: { $ref: "#/components/schemas/Provenance" }
+    Kpis:
+      type: object
+      required: [availability_rate, n_at_risk, n_governorates_reported, n_in_poc, window_days]
+      properties:
+        availability_rate: { type: number, minimum: 0, maximum: 1 }
+        n_at_risk: { type: integer }
+        n_governorates_reported: { type: integer, enum: [27] }
+        n_in_poc: { type: integer, enum: [3] }
+        window_days: { type: integer }
+        total_cells: { type: integer }
+        available_cells: { type: integer }
+        active_alerts: { type: integer }
+        monitored_medicines: { type: integer }
+        comparison:
+          type: array
+          items: { $ref: "#/components/schemas/ComparisonRow" }
+        horizon_trend:
+          type: array
+          items: { $ref: "#/components/schemas/HorizonTrend" }
+    ComparisonRow:
+      type: object
+      required: [governorate, name_ar, in_poc, availability_rate, n_red, n_yellow, n_green, n_grey, total_cells, worst_tier]
+      properties:
+        governorate: { type: string }
+        name_ar: { type: string }
+        in_poc: { type: boolean }
+        availability_rate: { type: number, minimum: 0, maximum: 1 }
+        n_red: { type: integer }
+        n_yellow: { type: integer }
+        n_green: { type: integer }
+        n_grey: { type: integer }
+        total_cells: { type: integer }
+        worst_tier: { $ref: "#/components/schemas/Tier" }
+    HorizonTrend:
+      type: object
+      required: [horizon_days, availability_rate, n_red]
+      properties:
+        horizon_days: { type: integer, enum: [7, 14, 28] }
+        availability_rate: { type: number, minimum: 0, maximum: 1 }
+        n_red: { type: integer }
+    Catalog:
+      type: object
+      required: [trade_items, manufacturers, classes, essential_classes, model_run]
+      properties:
+        trade_items:
+          type: array
+          items:
+            type: object
+            required: [gtin, name, inn, strength, dosage_form, awa_class, essential_class, manufacturer]
+            properties:
+              gtin: { type: string }
+              name: { type: string }
+              inn: { type: string }
+              strength: { type: string }
+              dosage_form: { type: string }
+              awa_class: { type: string }
+              essential_class: { type: string }
+              manufacturer: { type: string }
+        manufacturers: { type: array, items: { type: string } }
+        classes: { type: array, items: { type: string } }
+        essential_classes: { type: array, items: { type: string } }
+        model_run:
+          type: [object, "null"]
+          properties:
+            model_run_id: { type: string }
+            model_kind: { type: string }
+            seed: { type: integer }
+            scored_at: { type: string, format: date-time }
+            git_sha: { type: string }
+    ShipmentSummary:
+      type: object
+      required: [shipment_id, drug_id, trade_item_name, quantity_units, created_at, hop_count]
+      properties:
+        shipment_id: { type: string }
+        drug_id: { type: string }
+        trade_item_name: { type: string }
+        quantity_units: { type: integer }
+        created_at: { type: string, format: date-time }
+        hop_count: { type: integer }
